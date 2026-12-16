@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+.venv/
+venv/
+.env
+
+# Data / runtime
+data/bronze/*
+!data/bronze/.gitkeep
+data/silver/*
+!data/silver/.gitkeep
+data/gold/*
+!data/gold/.gitkeep
+data/dlq/*
+!data/dlq/.gitkeep
+data/warehouse.duckdb
+data/warehouse.duckdb.wal
+data/metrics.json
+data/producer_state.json
+*.log
+
+# Spark
+.spark-warehouse/
+metastore_db/
+derby.log
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+*.swp
+
+# Test
+.pytest_cache/
+.coverage
+htmlcov/

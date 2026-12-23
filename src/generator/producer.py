@@ -153,9 +153,9 @@ class MarketEventGenerator:
 
 def _build_producer(bootstrap_servers: str):
     # Import lazily so --dry-run works without kafka-python installed.
-    from kafka import KafkaProducer  # type: ignore
+    import kafka  # type: ignore
 
-    return KafkaProducer(
+    return kafka.KafkaProducer(
         bootstrap_servers=bootstrap_servers,
         value_serializer=lambda v: json.dumps(v).encode("utf-8"),
         key_serializer=lambda k: k.encode("utf-8") if k else None,

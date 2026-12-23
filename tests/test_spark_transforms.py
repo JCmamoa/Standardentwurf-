@@ -8,9 +8,11 @@ pyspark = pytest.importorskip("pyspark")
 import duckdb
 from pyspark.sql import SparkSession
 
+import src.streaming.stream_job as stream_job
 from src.streaming.stream_job import (
     _estimate_kafka_lag,
     _export_gold_snapshot,
+    _publish_dlq_records,
     _starting_offsets,
 )
 from src.streaming.transforms import (
@@ -36,6 +38,49 @@ def test_estimated_lag_sums_partition_offset_gaps():
     end = '{"market_ticks":{"0":12,"1":20}}'
     latest = '{"market_ticks":{"0":17,"1":18}}'
     assert _estimate_kafka_lag(end, latest) == 5
+
+
+def test_publish_dlq_records_checks_delivery_and_uses_kafka_key():
+    class FakeFuture:
+        def get(self, timeout):
+            assert timeout == 10
+
+    class FakeProducer:
+        def __init__(self):
+            self.sent = []
+            self.flushed = False
+
+        def send(self, topic, key, value):
+            self.sent.append((topic, key, value))
+            return FakeFuture()
+
+        def flush(self, timeout):
+            assert timeout == 10
+            self.flushed = True
+
+    producer = FakeProducer()
+    record = {
+        "topic": "market_ticks",
+        "partition": 2,
+        "offset": 42,
+        "dlq_reason": "negative_price",
+    }
+
+    _publish_dlq_records([record], producer, "market_ticks_dlq")
+
+    assert producer.sent == [
+        ("market_ticks_dlq", "market_ticks:2:42", record)
+    ]
+    assert producer.flushed is True
+
+
+def test_write_metrics_rejects_malformed_json(tmp_path, monkeypatch):
+    metrics_path = tmp_path / "metrics.json"
+    metrics_path.write_text("{bad-json", encoding="utf-8")
+    monkeypatch.setattr(stream_job, "METRICS_PATH", metrics_path)
+
+    with pytest.raises(json.JSONDecodeError):
+        stream_job._write_metrics({"status": "running"})
 
 
 def test_gold_parquet_snapshot_replaces_previous_window_values(tmp_path):

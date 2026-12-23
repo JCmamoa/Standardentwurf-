@@ -38,18 +38,21 @@ def _load_metrics() -> dict:
         return {}
     try:
         return json.loads(METRICS_PATH.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Metrics JSON is invalid: {METRICS_PATH}") from exc
+    except OSError as exc:
+        raise RuntimeError(f"Could not read metrics: {METRICS_PATH}") from exc
 
 
 def _query_df(con: duckdb.DuckDBPyConnection, sql: str) -> pd.DataFrame:
-    try:
-        return con.execute(sql).fetchdf()
-    except Exception:
-        return pd.DataFrame()
+    return con.execute(sql).fetchdf()
 
 
-metrics = _load_metrics()
+try:
+    metrics = _load_metrics()
+except RuntimeError as exc:
+    st.error(str(exc))
+    st.stop()
 
 # Top-level health
 col1, col2, col3, col4, col5 = st.columns(5)
@@ -72,14 +75,19 @@ con = duckdb.connect(str(WAREHOUSE_PATH), read_only=True)
 
 # Real-time view: latest price per symbol
 st.subheader("Real-Time View (latest price per symbol)")
-latest = _query_df(
-    con,
-    """
-    SELECT symbol, price, volume, source, event_time_utc, processing_time, latency_seconds, is_late
-    FROM v_latest_price
-    ORDER BY symbol
-    """,
-)
+try:
+    latest = _query_df(
+        con,
+        """
+        SELECT symbol, price, volume, source, event_time_utc, processing_time,
+               latency_seconds, is_late
+        FROM v_latest_price
+        ORDER BY symbol
+        """,
+    )
+except duckdb.Error as exc:
+    st.error(f"Could not query the latest-price view: {exc}")
+    st.stop()
 if latest.empty:
     st.info("No Silver data yet. Waiting for the streaming job...")
 else:
@@ -87,16 +95,21 @@ else:
 
 # Gold aggregates
 st.subheader("Consolidated History (Gold — one-minute window)")
-gold = _query_df(
-    con,
-    """
-    SELECT window_start, window_end, symbol, event_count, avg_price, min_price, max_price,
-           open_price, close_price, total_volume, late_event_count, last_processed_at
-    FROM gold_market_1m
-    ORDER BY window_start DESC, symbol
-    LIMIT 200
-    """,
-)
+try:
+    gold = _query_df(
+        con,
+        """
+        SELECT window_start, window_end, symbol, event_count, avg_price, min_price,
+               max_price, open_price, close_price, total_volume, late_event_count,
+               last_processed_at
+        FROM gold_market_1m
+        ORDER BY window_start DESC, symbol
+        LIMIT 200
+        """,
+    )
+except duckdb.Error as exc:
+    st.error(f"Could not query Gold aggregates: {exc}")
+    st.stop()
 if gold.empty:
     st.info("No Gold aggregates yet.")
 else:
@@ -116,15 +129,19 @@ if dlq_reasons:
 else:
     st.write("No DLQ errors have been recorded in metrics yet (or there are no invalid events).")
 
-dlq_recent = _query_df(
-    con,
-    """
-    SELECT dlq_time, dlq_reason, kafka_key, topic, partition, "offset", raw_value
-    FROM dlq_events
-    ORDER BY dlq_time DESC
-    LIMIT 50
-    """,
-)
+try:
+    dlq_recent = _query_df(
+        con,
+        """
+        SELECT dlq_time, dlq_reason, kafka_key, topic, partition, "offset", raw_value
+        FROM dlq_events
+        ORDER BY dlq_time DESC
+        LIMIT 50
+        """,
+    )
+except duckdb.Error as exc:
+    st.error(f"Could not query DLQ events: {exc}")
+    st.stop()
 if not dlq_recent.empty:
     st.write("Recent DLQ events:")
     st.dataframe(dlq_recent, use_container_width=True)

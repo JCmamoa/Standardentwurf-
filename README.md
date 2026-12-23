@@ -16,7 +16,7 @@ The default source is a synthetic event generator that simulates a market API/fe
 - **Real-time and historical views:**
   - **Real-time:** DuckDB view `v_latest_price`, updated every micro-batch.
   - **Consolidated history:** DuckDB table `gold_market_1m` and a Parquet snapshot of one-minute aggregates per symbol, updated every micro-batch.
-- **Dead-Letter Queue (DLQ):** malformed and invalid messages are persisted to Parquet and DuckDB with their rejection reason.
+- **Dead-Letter Queue (DLQ):** malformed and invalid messages are persisted to Parquet and DuckDB and published to `market_ticks_dlq` with their rejection reason.
 - **Observability:** `data/metrics.json` contains execution metrics, Kafka offsets, estimated lag, and DLQ counts.
 
 ---
@@ -49,7 +49,7 @@ flowchart LR
     F -.-> M
 ```
 
-The `market_ticks_dlq` topic is provisioned in `docker-compose.yml` for future broker-based DLQ publishing. In this local implementation, rejected messages are persisted to `data/dlq/` and DuckDB, including their reason and raw payload for inspection or replay.
+The `market_ticks_dlq` topic is provisioned in `docker-compose.yml`. Rejected messages are published there and also persisted to `data/dlq/` and DuckDB, including their reason and raw payload for inspection or replay. The local write completes before Kafka publishing; a publish failure stops the DLQ query checkpoint so the batch can be retried.
 
 ### Why these tools?
 
@@ -232,8 +232,10 @@ The generator intentionally produces:
 - **Future timestamps:** timestamps more than `MAX_FUTURE_EVENT_SKEW_MINUTES` (5 minutes by default) ahead are rejected so they cannot advance the watermark.
 - **Gold aggregates:** update mode keeps the current window visible. An upsert on `window_start+symbol` updates DuckDB and atomically replaces a single Parquet snapshot.
 - **Batch retries:** Silver and DLQ data are written under Spark batch-specific directories; retries overwrite the same batch. The Kafka topic/partition/offset key makes DLQ table writes idempotent.
+- **Warehouse serialization:** a process-wide lock serializes DuckDB writes from the four streaming queries, preventing concurrent transactions against the same local file.
+- **Failure visibility:** Silver and DLQ DuckDB failures are recorded in metrics and re-raised so the corresponding query checkpoint does not advance.
 - **Checkpointing:** each query (bronze/silver/gold/dlq) uses its own checkpoint under `data/checkpoints/`.
-- **External failures:** the producer configures Kafka retries. Spark uses `failOnDataLoss=false` for local topic recreation. DuckDB sink errors are recorded in metrics; Gold sink failures also stop the query to avoid advancing the checkpoint with a stale snapshot.
+- **External failures:** the producer configures Kafka retries. Spark uses `failOnDataLoss=false` for local topic recreation. DuckDB sink errors are recorded in metrics and stop the corresponding query so its checkpoint does not advance with a stale snapshot.
 - **Warehouse idempotency:** upserts use `event_id` for Silver, `window_start+symbol` for Gold, and `topic+partition+offset` for DLQ.
 
 ### What happens if an external API fails?
@@ -251,6 +253,7 @@ An external API can replace or feed the producer. In that case:
 ### DLQ
 
 - **Storage:** `data/dlq/` (Parquet) and the `dlq_events` table in `data/warehouse.duckdb`.
+- **Broker replay:** the `market_ticks_dlq` Kafka topic receives the same records. The key is `topic:partition:offset`, allowing replay consumers to correlate the broker and local records.
 - **Contents:** timestamp, reason (`dlq_reason`), raw payload (`raw_value`), and Kafka metadata (topic/partition/offset).
 - **Common reasons:** `malformed_json_or_schema`, `missing_event_id`, `invalid_symbol`, `missing_or_invalid_price`, `negative_price`, `missing_or_invalid_event_time`, `future_event_time`, and `event_too_late`.
 
@@ -303,7 +306,6 @@ Workspace settings are included under `.vscode/`.
 
 ## Production extensions
 
-- Publish DLQ records to the `market_ticks_dlq` Kafka topic as well as local storage, enabling dedicated replay consumers.
 - Use a Schema Registry (Avro/Protobuf) for a stronger schema contract.
 - Move Gold to a cloud warehouse or table format (BigQuery/Snowflake/Delta/Iceberg) and use a BI dashboard.
 - Add automated alerts for high lag, DLQ rate, or out-of-range prices.

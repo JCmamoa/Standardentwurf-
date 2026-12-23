@@ -22,6 +22,7 @@ import os
 import threading
 import time
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any, Dict
 
@@ -34,6 +35,7 @@ from src.config import (
     DLQ_DIR,
     GOLD_DIR,
     KAFKA_BOOTSTRAP_SERVERS,
+    KAFKA_DLQ_TOPIC,
     KAFKA_TOPIC,
     METRICS_PATH,
     SILVER_DIR,
@@ -49,6 +51,12 @@ from src.streaming.transforms import (
 )
 
 _METRICS_LOCK = threading.Lock()
+_WAREHOUSE_LOCK = threading.Lock()
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 
 def _starting_offsets(once: bool) -> str:
@@ -125,19 +133,57 @@ def _ensure_dirs() -> None:
 
 
 def _write_metrics(update: Dict[str, Any]) -> None:
-    """Merge-update a simple JSON metrics file (best-effort)."""
+    """Atomically merge-update the metrics JSON file."""
     with _METRICS_LOCK:
-        metrics: Dict[str, Any] = {}
-        if METRICS_PATH.exists():
-            try:
+        lock_handle = None
+        if fcntl is not None:
+            lock_handle = METRICS_PATH.with_suffix(".lock").open("a+", encoding="utf-8")
+            fcntl.flock(lock_handle, fcntl.LOCK_EX)
+
+        try:
+            metrics: Dict[str, Any] = {}
+            if METRICS_PATH.exists():
                 metrics = json.loads(METRICS_PATH.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
-                metrics = {}
-        metrics.update(update)
-        metrics["updated_at"] = datetime.now(timezone.utc).isoformat()
-        tmp = METRICS_PATH.with_suffix(".tmp")
-        tmp.write_text(json.dumps(metrics, indent=2, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(METRICS_PATH)
+            metrics.update(update)
+            metrics["updated_at"] = datetime.now(timezone.utc).isoformat()
+            tmp = METRICS_PATH.with_suffix(".tmp")
+            tmp.write_text(
+                json.dumps(metrics, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            tmp.replace(METRICS_PATH)
+        finally:
+            if lock_handle is not None:
+                fcntl.flock(lock_handle, fcntl.LOCK_UN)
+                lock_handle.close()
+
+
+def _build_dlq_producer(bootstrap_servers: str):
+    import kafka  # type: ignore
+
+    return kafka.KafkaProducer(
+        bootstrap_servers=bootstrap_servers,
+        value_serializer=lambda v: json.dumps(v, default=str).encode("utf-8"),
+        key_serializer=lambda k: k.encode("utf-8"),
+        acks="all",
+        retries=3,
+    )
+
+
+def _publish_dlq_records(
+    records: list[Dict[str, Any]],
+    producer: Any,
+    topic: str,
+) -> None:
+    """Publish DLQ records with explicit per-message delivery checks."""
+    for record in records:
+        key = (
+            f"{record.get('topic')}:{record.get('partition')}:"
+            f"{record.get('offset')}"
+        )
+        future = producer.send(topic, key=key, value=record)
+        future.get(timeout=10)
+    producer.flush(timeout=10)
 
 
 def _upsert_gold_to_duckdb(batch_df: DataFrame, batch_id: int) -> None:
@@ -150,68 +196,71 @@ def _upsert_gold_to_duckdb(batch_df: DataFrame, batch_id: int) -> None:
     if batch_df.isEmpty():
         return
 
-    # Upsert into DuckDB for low-latency dashboard queries
+    # Serialize local warehouse writes across the four streaming queries.
     try:
         import duckdb  # type: ignore
 
         pdf = batch_df.toPandas()
-        con = duckdb.connect(str(WAREHOUSE_PATH))
-        con.execute(
-            """
-            CREATE TABLE IF NOT EXISTS gold_market_1m (
-                window_start TIMESTAMP,
-                window_end TIMESTAMP,
-                symbol VARCHAR,
-                event_count BIGINT,
-                avg_price DOUBLE,
-                min_price DOUBLE,
-                max_price DOUBLE,
-                open_price DOUBLE,
-                close_price DOUBLE,
-                total_volume DOUBLE,
-                late_event_count BIGINT,
-                last_processed_at TIMESTAMP
-            )
-            """
-        )
-        con.register("batch_df", pdf)
-        con.execute("BEGIN TRANSACTION")
-        try:
-            con.execute(
-                """
-                DELETE FROM gold_market_1m
-                WHERE EXISTS (
-                    SELECT 1 FROM batch_df b
-                    WHERE gold_market_1m.window_start = b.window_start
-                      AND gold_market_1m.symbol = b.symbol
+        with _WAREHOUSE_LOCK:
+            con = duckdb.connect(str(WAREHOUSE_PATH))
+            try:
+                con.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS gold_market_1m (
+                        window_start TIMESTAMP,
+                        window_end TIMESTAMP,
+                        symbol VARCHAR,
+                        event_count BIGINT,
+                        avg_price DOUBLE,
+                        min_price DOUBLE,
+                        max_price DOUBLE,
+                        open_price DOUBLE,
+                        close_price DOUBLE,
+                        total_volume DOUBLE,
+                        late_event_count BIGINT,
+                        last_processed_at TIMESTAMP
+                    )
+                    """
                 )
-                """
-            )
-            con.execute(
-                """
-                INSERT INTO gold_market_1m
-                SELECT window_start, window_end, symbol, event_count, avg_price,
-                       min_price, max_price, open_price, close_price, total_volume,
-                       late_event_count, last_processed_at
-                FROM batch_df
-                """
-            )
-            con.execute("COMMIT")
-        except Exception:
-            con.execute("ROLLBACK")
-            raise
+                con.register("batch_df", pdf)
+                con.execute("BEGIN TRANSACTION")
+                try:
+                    con.execute(
+                        """
+                        DELETE FROM gold_market_1m
+                        WHERE EXISTS (
+                            SELECT 1 FROM batch_df b
+                            WHERE gold_market_1m.window_start = b.window_start
+                              AND gold_market_1m.symbol = b.symbol
+                        )
+                        """
+                    )
+                    con.execute(
+                        """
+                        INSERT INTO gold_market_1m
+                        SELECT window_start, window_end, symbol, event_count, avg_price,
+                               min_price, max_price, open_price, close_price, total_volume,
+                               late_event_count, last_processed_at
+                        FROM batch_df
+                        """
+                    )
+                    con.execute("COMMIT")
+                except Exception:
+                    con.execute("ROLLBACK")
+                    raise
 
-        _export_gold_snapshot(con, GOLD_DIR / "gold_market_1m.parquet")
-        total = con.execute("SELECT COUNT(*) FROM gold_market_1m").fetchone()[0]
-        con.close()
-        _write_metrics(
-            {
-                "last_gold_batch_id": batch_id,
-                "last_gold_batch_rows": int(len(pdf)),
-                "gold_rows_total": int(total),
-                "last_gold_write_at": datetime.now(timezone.utc).isoformat(),
-            }
-        )
+                _export_gold_snapshot(con, GOLD_DIR / "gold_market_1m.parquet")
+                total = con.execute("SELECT COUNT(*) FROM gold_market_1m").fetchone()[0]
+            finally:
+                con.close()
+            _write_metrics(
+                {
+                    "last_gold_batch_id": batch_id,
+                    "last_gold_batch_rows": int(len(pdf)),
+                    "gold_rows_total": int(total),
+                    "last_gold_write_at": datetime.now(timezone.utc).isoformat(),
+                }
+            )
     except Exception as exc:
         _write_metrics(
             {
@@ -237,66 +286,75 @@ def _write_silver_batch(batch_df: DataFrame, batch_id: int) -> None:
         import duckdb  # type: ignore
 
         pdf = batch_df.toPandas()
-        con = duckdb.connect(str(WAREHOUSE_PATH))
-        con.execute(
-            """
-            CREATE TABLE IF NOT EXISTS silver_ticks (
-                event_id VARCHAR,
-                symbol VARCHAR,
-                price DOUBLE,
-                volume DOUBLE,
-                currency VARCHAR,
-                source VARCHAR,
-                event_time_utc TIMESTAMP,
-                processing_time TIMESTAMP,
-                event_date DATE,
-                event_hour TIMESTAMP,
-                is_late BOOLEAN,
-                latency_seconds BIGINT,
-                kafka_key VARCHAR,
-                topic VARCHAR,
-                partition INTEGER,
-                "offset" BIGINT
+        with _WAREHOUSE_LOCK:
+            con = duckdb.connect(str(WAREHOUSE_PATH))
+            try:
+                con.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS silver_ticks (
+                        event_id VARCHAR,
+                        symbol VARCHAR,
+                        price DOUBLE,
+                        volume DOUBLE,
+                        currency VARCHAR,
+                        source VARCHAR,
+                        event_time_utc TIMESTAMP,
+                        processing_time TIMESTAMP,
+                        event_date DATE,
+                        event_hour TIMESTAMP,
+                        is_late BOOLEAN,
+                        latency_seconds BIGINT,
+                        kafka_key VARCHAR,
+                        topic VARCHAR,
+                        partition INTEGER,
+                        "offset" BIGINT
+                    )
+                    """
+                )
+                con.register("silver_batch", pdf)
+                con.execute("BEGIN TRANSACTION")
+                try:
+                    con.execute(
+                        """
+                        DELETE FROM silver_ticks
+                        WHERE event_id IN (SELECT event_id FROM silver_batch)
+                        """
+                    )
+                    con.execute(
+                        """
+                        INSERT INTO silver_ticks
+                        SELECT event_id, symbol, price, volume, currency, source,
+                               event_time_utc, processing_time, event_date, event_hour,
+                               is_late, latency_seconds, kafka_key, topic, partition, "offset"
+                        FROM silver_batch
+                        """
+                    )
+                    con.execute(
+                        """
+                        CREATE OR REPLACE VIEW v_latest_price AS
+                        SELECT * EXCLUDE (rn) FROM (
+                            SELECT *, ROW_NUMBER() OVER (
+                                PARTITION BY symbol ORDER BY event_time_utc DESC
+                            ) AS rn
+                            FROM silver_ticks
+                        ) WHERE rn = 1
+                        """
+                    )
+                    con.execute("COMMIT")
+                except Exception:
+                    con.execute("ROLLBACK")
+                    raise
+                total = con.execute("SELECT COUNT(*) FROM silver_ticks").fetchone()[0]
+            finally:
+                con.close()
+            _write_metrics(
+                {
+                    "last_silver_batch_id": batch_id,
+                    "last_silver_batch_rows": int(len(pdf)),
+                    "silver_rows_total": int(total),
+                    "last_silver_write_at": datetime.now(timezone.utc).isoformat(),
+                }
             )
-            """
-        )
-        con.register("silver_batch", pdf)
-        # Idempotent on event_id
-        con.execute(
-            """
-            DELETE FROM silver_ticks
-            WHERE event_id IN (SELECT event_id FROM silver_batch)
-            """
-        )
-        con.execute(
-            """
-            INSERT INTO silver_ticks
-            SELECT event_id, symbol, price, volume, currency, source,
-                   event_time_utc, processing_time, event_date, event_hour,
-                   is_late, latency_seconds, kafka_key, topic, partition, "offset"
-            FROM silver_batch
-            """
-        )
-        # convenience view: latest price per symbol (real-time view)
-        con.execute(
-            """
-            CREATE OR REPLACE VIEW v_latest_price AS
-            SELECT * EXCLUDE (rn) FROM (
-                SELECT *, ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY event_time_utc DESC) AS rn
-                FROM silver_ticks
-            ) WHERE rn = 1
-            """
-        )
-        total = con.execute("SELECT COUNT(*) FROM silver_ticks").fetchone()[0]
-        con.close()
-        _write_metrics(
-            {
-                "last_silver_batch_id": batch_id,
-                "last_silver_batch_rows": int(len(pdf)),
-                "silver_rows_total": int(total),
-                "last_silver_write_at": datetime.now(timezone.utc).isoformat(),
-            }
-        )
     except Exception as exc:
         _write_metrics(
             {
@@ -304,9 +362,15 @@ def _write_silver_batch(batch_df: DataFrame, batch_id: int) -> None:
                 "last_silver_duckdb_error_at": datetime.now(timezone.utc).isoformat(),
             }
         )
+        raise
 
 
-def _write_dlq_batch(batch_df: DataFrame, batch_id: int) -> None:
+def _write_dlq_batch(
+    batch_df: DataFrame,
+    batch_id: int,
+    kafka_bootstrap_servers: str = KAFKA_BOOTSTRAP_SERVERS,
+    kafka_dlq_topic: str = KAFKA_DLQ_TOPIC,
+) -> None:
     """foreachBatch sink for DLQ: parquet + DuckDB + metrics."""
     if batch_df.isEmpty():
         return
@@ -317,52 +381,62 @@ def _write_dlq_batch(batch_df: DataFrame, batch_id: int) -> None:
         import duckdb  # type: ignore
 
         pdf = batch_df.toPandas()
-        con = duckdb.connect(str(WAREHOUSE_PATH))
-        con.execute(
-            """
-            CREATE TABLE IF NOT EXISTS dlq_events (
-                dlq_time TIMESTAMP,
-                dlq_reason VARCHAR,
-                kafka_key VARCHAR,
-                raw_value VARCHAR,
-                topic VARCHAR,
-                partition INTEGER,
-                "offset" BIGINT,
-                kafka_timestamp TIMESTAMP
+        with _WAREHOUSE_LOCK:
+            con = duckdb.connect(str(WAREHOUSE_PATH))
+            try:
+                con.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS dlq_events (
+                        dlq_time TIMESTAMP,
+                        dlq_reason VARCHAR,
+                        kafka_key VARCHAR,
+                        raw_value VARCHAR,
+                        topic VARCHAR,
+                        partition INTEGER,
+                        "offset" BIGINT,
+                        kafka_timestamp TIMESTAMP
+                    )
+                    """
+                )
+                con.register("dlq_batch", pdf)
+                con.execute("BEGIN TRANSACTION")
+                try:
+                    con.execute(
+                        """
+                        DELETE FROM dlq_events
+                        WHERE EXISTS (
+                            SELECT 1 FROM dlq_batch b
+                            WHERE dlq_events.topic = b.topic
+                              AND dlq_events.partition = b.partition
+                              AND dlq_events."offset" = b."offset"
+                        )
+                        """
+                    )
+                    con.execute("INSERT INTO dlq_events SELECT * FROM dlq_batch")
+                    con.execute("COMMIT")
+                except Exception:
+                    con.execute("ROLLBACK")
+                    raise
+                total = con.execute("SELECT COUNT(*) FROM dlq_events").fetchone()[0]
+                reasons = (
+                    con.execute(
+                        "SELECT dlq_reason, COUNT(*) AS n FROM dlq_events "
+                        "GROUP BY dlq_reason ORDER BY n DESC"
+                    )
+                    .fetchdf()
+                    .to_dict(orient="records")
+                )
+            finally:
+                con.close()
+            _write_metrics(
+                {
+                    "last_dlq_batch_id": batch_id,
+                    "last_dlq_batch_rows": int(len(pdf)),
+                    "dlq_rows_total": int(total),
+                    "dlq_reasons": reasons,
+                    "last_dlq_write_at": datetime.now(timezone.utc).isoformat(),
+                }
             )
-            """
-        )
-        con.register("dlq_batch", pdf)
-        con.execute(
-            """
-            DELETE FROM dlq_events
-            WHERE EXISTS (
-                SELECT 1 FROM dlq_batch b
-                WHERE dlq_events.topic = b.topic
-                  AND dlq_events.partition = b.partition
-                  AND dlq_events."offset" = b."offset"
-            )
-            """
-        )
-        con.execute("INSERT INTO dlq_events SELECT * FROM dlq_batch")
-        total = con.execute("SELECT COUNT(*) FROM dlq_events").fetchone()[0]
-        reasons = (
-            con.execute(
-                "SELECT dlq_reason, COUNT(*) AS n FROM dlq_events GROUP BY dlq_reason ORDER BY n DESC"
-            )
-            .fetchdf()
-            .to_dict(orient="records")
-        )
-        con.close()
-        _write_metrics(
-            {
-                "last_dlq_batch_id": batch_id,
-                "last_dlq_batch_rows": int(len(pdf)),
-                "dlq_rows_total": int(total),
-                "dlq_reasons": reasons,
-                "last_dlq_write_at": datetime.now(timezone.utc).isoformat(),
-            }
-        )
     except Exception as exc:
         _write_metrics(
             {
@@ -370,6 +444,22 @@ def _write_dlq_batch(batch_df: DataFrame, batch_id: int) -> None:
                 "last_dlq_duckdb_error_at": datetime.now(timezone.utc).isoformat(),
             }
         )
+        raise
+
+    producer = _build_dlq_producer(kafka_bootstrap_servers)
+    try:
+        records = batch_df.toPandas().to_dict(orient="records")
+        _publish_dlq_records(records, producer, kafka_dlq_topic)
+    except Exception as exc:
+        _write_metrics(
+            {
+                "last_dlq_kafka_error": str(exc),
+                "last_dlq_kafka_error_at": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+        raise
+    finally:
+        producer.close(timeout=10)
 
 
 def start_stream(
@@ -431,9 +521,14 @@ def start_stream(
     gold_q = gold_writer.start()
 
     # DLQ
+    dlq_sink = partial(
+        _write_dlq_batch,
+        kafka_bootstrap_servers=bootstrap_servers,
+        kafka_dlq_topic=KAFKA_DLQ_TOPIC,
+    )
     dlq_writer = (
         dlq_df.writeStream.outputMode("append")
-        .foreachBatch(_write_dlq_batch)
+        .foreachBatch(dlq_sink)
         .option("checkpointLocation", str(CHECKPOINT_DIR / "dlq"))
     )
     dlq_writer = dlq_writer.trigger(availableNow=True) if once else dlq_writer.trigger(processingTime=trigger_interval)

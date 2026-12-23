@@ -19,6 +19,7 @@ data/dlq/*
 data/warehouse.duckdb
 data/warehouse.duckdb.wal
 data/metrics.json
+data/metrics.lock
 data/producer_state.json
 *.log
 
